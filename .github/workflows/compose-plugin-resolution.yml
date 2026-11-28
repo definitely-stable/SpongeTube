@@ -25,8 +25,6 @@ jobs:
   clean-cache-compose:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      GRADLE_USER_HOME: ${{ runner.temp }}/compose-resolution-gradle
     steps:
       - name: Checkout exact source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,8 +39,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test ! -e "$GRADLE_USER_HOME"
-          mkdir -p "$GRADLE_USER_HOME" build/compose-resolution
+          clean_home="$RUNNER_TEMP/compose-resolution-gradle"
+          test ! -e "$clean_home"
+          mkdir -p "$clean_home" build/compose-resolution
+          printf 'GRADLE_USER_HOME=%s\n' "$clean_home" >> "$GITHUB_ENV"
           printf '%s\n' "$SOURCE_SHA" > build/compose-resolution/source-sha.txt
 
       - name: Set up JDK 17
@@ -50,6 +50,18 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Ensure Android API 36 build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ ! -f "$sdk/platforms/android-36/android.jar" || ! -x "$sdk/build-tools/36.0.0/aapt2" ]]; then
+            manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+            test -x "$manager"
+            yes | "$manager" --licenses >/dev/null || true
+            "$manager" "platforms;android-36" "build-tools;36.0.0"
+          fi
 
       - name: Observe published marker and module independently
         shell: bash
