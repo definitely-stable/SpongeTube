@@ -1,6 +1,19 @@
 import org.gradle.api.initialization.resolve.RepositoriesMode
 
 pluginManagement {
+    // The published Compose marker points to this exact JetBrains module.
+    // Avoid the independently failing marker lookup; keep the requested
+    // catalog version and existing strict artifact verification unchanged.
+    resolutionStrategy {
+        eachPlugin {
+            if (requested.id.id == "org.jetbrains.kotlin.plugin.compose") {
+                val version = requireNotNull(requested.version) {
+                    "Compose compiler plugin requires an explicit catalog version"
+                }
+                useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:$version")
+            }
+        }
+    }
     repositories {
         google()
         mavenCentral()
