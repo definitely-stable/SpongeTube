@@ -36,6 +36,9 @@ class M4ReserveLabLifecycleAndroidTest {
             .getString("spongetube.m4ui.controlBaseUrl")
         assumeTrue("Requires isolated N4R Media Lab", !control.isNullOrBlank())
         val base = checkNotNull(control)
+        // Android debug network security permits only the literal localhost
+        // domain. adb reverse maps it to the host-side control listener.
+        assertEquals("http://localhost:18082", base)
         check(File(context.filesDir, "sponge").deleteRecursively())
         var activity: M4ReserveLabActivity? = null
         try {

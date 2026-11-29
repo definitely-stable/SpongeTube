@@ -136,6 +136,8 @@ jobs:
           ./gradlew --dependency-verification=strict \
             :app:connectedDebugAndroidTest \
             -Pandroid.testInstrumentationRunnerArguments.class=io.github.definitelystable.spongetube.M4ReserveLabAndroidTest
+          # Gradle replaces connected test results on the second invocation.
+          cp -a app/build/outputs/androidTest-results "$root/n0-androidTest-results"
 
           for attempt in {1..60}; do
             count="$(python3 -c 'import json,sys; print(sum(1 for line in open(sys.argv[1]) if line.strip() and json.loads(line).get("plane") == "data"))' "$trace" 2>/dev/null || echo 0)"
@@ -183,7 +185,21 @@ jobs:
           ./gradlew --dependency-verification=strict \
             :app:connectedDebugAndroidTest \
             -Pandroid.testInstrumentationRunnerArguments.class=io.github.definitelystable.spongetube.M4ReserveLabLifecycleAndroidTest \
-            -Pandroid.testInstrumentationRunnerArguments.spongetube.m4ui.controlBaseUrl=http://127.0.0.1:18082
+            -Pandroid.testInstrumentationRunnerArguments.spongetube.m4ui.controlBaseUrl=http://localhost:18082
+          # Require the exact executed testcase, never a skipped test.
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+          root = pathlib.Path("app/build/outputs/androidTest-results/connected/debug")
+          cases = [case for path in root.rglob("TEST-*.xml")
+                   for case in ET.parse(path).getroot().iter("testcase")]
+          expected = "io.github.definitelystable.spongetube.M4ReserveLabLifecycleAndroidTest"
+          if len(cases) != 1 or cases[0].get("classname") != expected or (
+              cases[0].get("name") != "backgroundCancelsBlockedFillBeforeNewActivityOwnsStore"
+          ) or any(cases[0].find(tag) is not None for tag in ("failure", "error", "skipped")):
+              raise SystemExit("Missing, skipped or failed exact lifecycle instrumentation testcase")
+          print("M4-A1c lifecycle JUnit PASS: exactly one executed testcase")
+          PY
           # The server logs the interrupted request after releasing its body gate.
           for attempt in {1..100}; do
             if [[ -s "$trace" ]] && jq -es 'any(.[]; .plane == "data")' "$trace" >/dev/null; then break; fi

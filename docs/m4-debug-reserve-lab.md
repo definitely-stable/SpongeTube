@@ -78,3 +78,7 @@ No YouTube/M3 media delivery claim, VPN replacement claim, runtime
 adaptation, autonomous prefetch, production launcher or playback control,
 or benchmark performance claim. M4-A1c measures and displays durable
 coverage at a fixed F1 lab playhead, **not** a moving Media3 player.
+
+### Lifecycle control endpoint
+
+The Android control URL must use `http://localhost:18082` through adb reverse; `127.0.0.1` is intentionally not allowlisted by the debug network security config. The host runner may still use `127.0.0.1` for its readiness checks. N0 JUnit/logcat is retained separately before the second instrumentation invocation, and the lifecycle testcase must execute (no skip).
