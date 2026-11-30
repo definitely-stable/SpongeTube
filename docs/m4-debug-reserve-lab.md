@@ -82,3 +82,13 @@ coverage at a fixed F1 lab playhead, **not** a moving Media3 player.
 ### Lifecycle control endpoint
 
 The Android control URL must use `http://localhost:18082` through adb reverse; `127.0.0.1` is intentionally not allowlisted by the debug network security config. The host runner may still use `127.0.0.1` for its readiness checks. N0 JUnit/logcat is retained separately before the second instrumentation invocation, and the lifecycle testcase must execute (no skip).
+
+### Cancellation-safe teardown
+
+The complete debug lab teardown (runtime close, store close, terminal UI
+publication) runs inside one outer `withContext(NonCancellable)` on the
+calling UI dispatcher. Only the resource closure is nested on IO. Returning
+from IO therefore cannot resume into the cancelled session before publishing
+the terminal state. The session mutex remains held until this sequence ends.
+Host tests cover cancellation before and during IO closure, and closure
+failure reporting. The real N4R foreground test remains mandatory.

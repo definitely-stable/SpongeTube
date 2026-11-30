@@ -40,7 +40,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -211,41 +210,35 @@ class M4ReserveLabActivity : ComponentActivity() {
                 // recovery/broker and storage have both closed.
                 Log.i("M4ReserveLab", "session cleanup begins phase=${labState.phase}")
                 try {
-                    var shutdownFailure: Throwable? = null
-                    withContext(NonCancellable + Dispatchers.IO) {
-                        try {
+                    completeLabTeardown(
+                        closeRuntime = {
                             Log.i("M4ReserveLab", "closing recovery and broker")
                             bridge?.shutdown()
                             Log.i("M4ReserveLab", "recovery and broker closed")
-                        } catch (error: Throwable) {
-                            shutdownFailure = error
-                            Log.e("M4ReserveLab", "runtime shutdown failed", error)
-                        } finally {
-                            try {
-                                Log.i("M4ReserveLab", "closing extent store")
-                                store?.close()
-                                Log.i("M4ReserveLab", "extent store closed")
-                            } catch (error: Throwable) {
-                                shutdownFailure = shutdownFailure ?: error
-                                Log.e("M4ReserveLab", "extent store close failed", error)
+                        },
+                        closeStore = {
+                            Log.i("M4ReserveLab", "closing extent store")
+                            store?.close()
+                            Log.i("M4ReserveLab", "extent store closed")
+                        },
+                        publish = { shutdownFailure ->
+                            Log.i("M4ReserveLab", "session cleanup complete phase=${labState.phase}")
+                            if (shutdownFailure != null) {
+                                Log.e("M4ReserveLab", "session shutdown failed", shutdownFailure)
                             }
-                        }
-                    }
-                    withContext(NonCancellable + Dispatchers.Main.immediate) {
-                        Log.i("M4ReserveLab", "session cleanup complete phase=${labState.phase}")
-                        if (activationId == id && labState.phase == LabPhase.STOPPING) {
-                            val error = shutdownFailure
-                            labState = if (error == null) {
-                                M4ReserveLabState()
-                            } else {
-                                M4ReserveLabState(
-                                    phase = LabPhase.ERROR,
-                                    error = "Session shutdown failed: " +
-                                        error.javaClass.simpleName,
-                                )
+                            if (activationId == id) {
+                                if (shutdownFailure != null) {
+                                    labState = M4ReserveLabState(
+                                        phase = LabPhase.ERROR,
+                                        error = "Session shutdown failed: " +
+                                            shutdownFailure.javaClass.simpleName,
+                                    )
+                                } else if (labState.phase == LabPhase.STOPPING) {
+                                    labState = M4ReserveLabState()
+                                }
                             }
-                        }
-                    }
+                        },
+                    )
                 } finally {
                     if (ownsSession) sessionMutex.unlock()
                 }
