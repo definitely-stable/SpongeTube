@@ -19,6 +19,13 @@ import io.github.definitelystable.spongetube.core.storage.ExtentStore
 import java.io.Closeable
 import java.net.URL
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Provisional bridge runtime parameters; recorded in evidence.
@@ -102,8 +109,13 @@ class PlaybackBridgeRuntime internal constructor(
     val sessionId: String,
     private val clockNs: () -> Long,
     private val listener: PlaybackBridgeEventListener?,
+    private val readDrainTimeoutMs: Long = 10_000L,
 ) {
     private val readCounter = AtomicLong()
+    private val readLock = Any()
+    private val activeReadIds = MutableStateFlow<Set<String>>(emptySet())
+    private val readCloseFailures = linkedMapOf<String, Throwable>()
+    private val shutdownMutex = Mutex()
     private val reserveExecutor = ReserveDemandExecutor(this)
     private val eventCounter = AtomicLong()
     private val eventLock = Any()
@@ -113,20 +125,26 @@ class PlaybackBridgeRuntime internal constructor(
 
     init {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
+        require(readDrainTimeoutMs > 0)
     }
 
-    fun newReadSession(): PlaybackReadSession {
-        if (closed) {
-            throw PlaybackBridgeException(
-                failure = PlaybackBridgeFailure.RUNTIME_CLOSED,
-                message = "playback bridge runtime is closed",
-            )
-        }
-        return PlaybackReadSession(
-            runtime = this,
-            readId = "r" + readCounter.incrementAndGet(),
-        )
+    fun newReadSession(): PlaybackReadSession = synchronized(readLock) {
+        ensureReserveOpen()
+        val id = "r" + readCounter.incrementAndGet()
+        activeReadIds.value = activeReadIds.value + id
+        PlaybackReadSession(runtime = this, readId = id)
     }
+
+    /** Called only after the session's last operation and handle close finish. */
+    internal fun onReadSessionClosed(readId: String, failure: Throwable?) {
+        synchronized(readLock) {
+            check(readId in activeReadIds.value) { "unknown closed read session: $readId" }
+            if (failure != null) readCloseFailures[readId] = failure
+            activeReadIds.value = activeReadIds.value - readId
+        }
+    }
+
+    internal fun activeReadSessionIds(): Set<String> = activeReadIds.value
 
     /**
      * RESERVE joins the same RecoveryChain and FetchBroker owner as PLAYBACK.
@@ -194,14 +212,32 @@ class PlaybackBridgeRuntime internal constructor(
     }
 
     /**
-     * Session shutdown (M2-C order): stop recovery (every open chain ends as
-     * SESSION_TERMINATION and no chain starts another attempt), then shut
-     * down the FetchBroker.
+     * Caller releases the player first. Close admission atomically with
+     * registration, stop remote ownership, then await the caller-owned
+     * reserve pass and local read sessions (including interrupted IO cleanup).
+     * A timeout/failure is not a successful shutdown: do not close the store
+     * while operations may still own handles. A later call can retry the drain.
      */
-    suspend fun shutdown() {
-        closed = true
-        recovery.shutdown()
-        broker.shutdown()
+    suspend fun shutdown() = withContext(NonCancellable) {
+        shutdownMutex.withLock {
+            synchronized(readLock) { closed = true }
+            recovery.shutdown()
+            broker.shutdown()
+            val drained = withTimeoutOrNull(readDrainTimeoutMs) {
+                reserveExecutor.awaitIdle()
+                activeReadIds.first { it.isEmpty() }
+                true
+            } ?: false
+            check(drained) {
+                "playback runtime drain timed out: activeReadIds=${activeReadIds.value}; " +
+                    "reserve pass may still be draining"
+            }
+            val failures = synchronized(readLock) { readCloseFailures.toMap() }
+            check(failures.isEmpty()) {
+                "playback read session close failed: " +
+                    failures.entries.joinToString { "${it.key}:${it.value.javaClass.simpleName}" }
+            }
+        }
     }
 
     internal suspend fun acquire(

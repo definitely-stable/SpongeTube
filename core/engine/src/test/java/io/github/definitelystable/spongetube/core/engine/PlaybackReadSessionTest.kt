@@ -287,6 +287,7 @@ class PlaybackReadSessionTest {
             }
         }
         assertEquals(0, h.broker.activeFetchCountForTest())
+        h.awaitCondition { h.runtime.activeReadSessionIds().isEmpty() }
         assertEquals(1, h.events(PlaybackBridgeEventKind.CLOSE).size)
         assertFalse(h.store.contains(f.video[1].extentId))
     }

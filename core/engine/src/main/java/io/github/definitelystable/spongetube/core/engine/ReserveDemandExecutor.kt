@@ -49,6 +49,9 @@ internal class ReserveDemandExecutor(
     private val mutex = Mutex()
     private val consumerCounter = AtomicLong()
 
+    /** Called after runtime admission closes; no later pass can touch storage. */
+    suspend fun awaitIdle() = mutex.withLock { Unit }
+
     suspend fun execute(
         requirements: PlaybackRequirementSet,
         playheadUs: Long,

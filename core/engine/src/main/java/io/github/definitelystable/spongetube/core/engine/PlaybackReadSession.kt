@@ -8,6 +8,9 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -22,8 +25,10 @@ import kotlinx.coroutines.runBlocking
  *
  * Blocking API for the Media3 loader thread. Thread interruption during a
  * wait releases the broker lease and surfaces as [InterruptedIOException].
- * Instances are single-use and not thread-safe; [close] may be called at any
- * time, repeatedly, including without a successful [open].
+ * Open/read operations are single-use and serialized by the caller.
+ * [close] is idempotent and can race an interrupted operation. In that case
+ * it requests closure; the operation's finally owns actual handle release.
+ * Runtime shutdown waits for that finalization before storage can close.
  */
 @SpongeBridgeApi
 class PlaybackReadSession internal constructor(
@@ -41,7 +46,10 @@ class PlaybackReadSession internal constructor(
     private var openReadCalls = 0
     private var refreshCalls = 0
     private var opened = false
-    private var closed = false
+    private val lifecycleLock = Any()
+    @Volatile private var closed = false
+    private var operationActive = false
+    private var finalizationStarted = false
 
     /** Number of ExtentStore.openRead calls made by this session. */
     val openReadCount: Int
@@ -68,23 +76,56 @@ class PlaybackReadSession internal constructor(
     ): Int = blocking { readInternal(buffer, offset, length) }
 
     override fun close() {
-        if (closed) {
-            return
+        val finalize = synchronized(lifecycleLock) {
+            closed = true
+            claimFinalization()
         }
-        closed = true
-        val current = handle
-        handle = null
-        handleUnit = null
+        if (finalize) finishClose()
+    }
+
+    // lifecycleLock must be held; only one path may close the local handle.
+    private fun claimFinalization(): Boolean {
+        if (!closed || operationActive || finalizationStarted) return false
+        finalizationStarted = true
+        return true
+    }
+
+    private fun beginOperation() {
+        synchronized(lifecycleLock) {
+            check(!closed && !operationActive) { "read session closed or operation active" }
+            runtime.ensureReserveOpen()
+            operationActive = true
+        }
+    }
+
+    private fun endOperation() {
+        val finalize = synchronized(lifecycleLock) {
+            check(operationActive)
+            operationActive = false
+            claimFinalization()
+        }
+        if (finalize) finishClose()
+    }
+
+    private fun finishClose() {
+        var failure: Throwable? = null
         try {
-            current?.close()
+            closeHandle()
+        } catch (error: Throwable) {
+            failure = error
+            throw error
         } finally {
-            if (opened) {
-                emit(
-                    event = PlaybackBridgeEventKind.CLOSE,
-                    bytesLocal = bytesLocal,
-                    openReadCalls = openReadCalls,
-                    coverageRefreshCalls = refreshCalls,
-                )
+            try {
+                if (opened) {
+                    emit(
+                        event = PlaybackBridgeEventKind.CLOSE,
+                        bytesLocal = bytesLocal,
+                        openReadCalls = openReadCalls,
+                        coverageRefreshCalls = refreshCalls,
+                    )
+                }
+            } finally {
+                runtime.onReadSessionClosed(readId, failure)
             }
         }
     }
@@ -433,16 +474,52 @@ class PlaybackReadSession internal constructor(
 
     private fun <T> blocking(block: suspend () -> T): T =
         try {
-            runBlocking { block() }
+            // Do not bind a suspended cleanup continuation to the loader's
+            // runBlocking event loop: interruption may make that loop exit
+            // before IO returns. Unconfined starts inline (the local fast
+            // path has no extra dispatch) and resumes on the suspending
+            // operation's dispatcher. Session state remains single-operation.
+            runBlocking(Dispatchers.Unconfined) {
+                beginOperation()
+                var failure: Throwable? = null
+                try {
+                    currentCoroutineContext().ensureActive()
+                    block()
+                } catch (error: Throwable) {
+                    failure = error
+                    throw error
+                } finally {
+                    try {
+                        endOperation()
+                    } catch (cleanup: Throwable) {
+                        val original = failure
+                        if (original == null) throw cleanup
+                        if (original !== cleanup) original.addSuppressed(cleanup)
+                    }
+                }
+            }
         } catch (interrupted: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw InterruptedIOException(
+            val error = InterruptedIOException(
                 "interrupted while waiting for Sponge coverage",
             ).apply { initCause(interrupted) }
+            try {
+                close()
+            } catch (cleanup: Throwable) {
+                error.addSuppressed(cleanup)
+            } finally {
+                Thread.currentThread().interrupt()
+            }
+            throw error
         } catch (cancelled: CancellationException) {
-            throw InterruptedIOException(
+            val error = InterruptedIOException(
                 "cancelled while waiting for Sponge coverage",
             ).apply { initCause(cancelled) }
+            try {
+                close()
+            } catch (cleanup: Throwable) {
+                error.addSuppressed(cleanup)
+            }
+            throw error
         }
 
     companion object {
