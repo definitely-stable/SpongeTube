@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only bounded upstream probe for #199/#204; never changes trust pins."""
 import hashlib
+import http.client
 import json
 import pathlib
 import re
@@ -54,6 +55,14 @@ def observe(opener, url, expected, max_bytes=MAX_BYTES):
             if response.status != 200:
                 row["outcome"] = "HTTP_ERROR"
                 return row
+            declared = response.headers.get("Content-Length")
+            if declared is not None:
+                if not declared.isascii() or not declared.isdecimal():
+                    row["outcome"] = "INVALID_LENGTH"
+                    return row
+                if int(declared) > max_bytes:
+                    row["outcome"] = "OVERSIZED"
+                    return row
             digest = hashlib.sha256()
             count = 0
             while True:
@@ -69,6 +78,9 @@ def observe(opener, url, expected, max_bytes=MAX_BYTES):
                     return row
                 digest.update(chunk)
             row["sizeBytes"] = count
+            if declared is not None and count != int(declared):
+                row["outcome"] = "TRUNCATED_OR_LENGTH_MISMATCH"
+                return row
             row["sha256"] = digest.hexdigest()
             if count == 0:
                 row["outcome"] = "EMPTY"
@@ -83,7 +95,7 @@ def observe(opener, url, expected, max_bytes=MAX_BYTES):
             outcome="HTTP_ERROR",
         )
         exc.close()
-    except (OSError, ValueError, EOFError) as exc:
+    except (OSError, ValueError, EOFError, http.client.HTTPException) as exc:
         row.update(outcome="UNAVAILABLE", errorClass=type(exc).__name__)
         if isinstance(exc, urllib.error.URLError):
             row["reasonClass"] = type(exc.reason).__name__

@@ -19,6 +19,7 @@ PIN = hashlib.sha256(b"artifact").hexdigest()
 class Response(io.BytesIO):
     status = 200
     url = URL
+    headers = {}
 
 
 class Opener:
@@ -48,6 +49,20 @@ class ComposeProbeTests(unittest.TestCase):
 
     def test_oversized_body_not_hashed_as_complete(self):
         row = probe.observe(Opener(Response(b"12345")), URL, [PIN], max_bytes=4)
+        self.assertEqual("OVERSIZED", row["outcome"])
+        self.assertNotIn("sha256", row)
+
+    def test_truncated_body_is_not_a_complete_digest(self):
+        response = Response(b"artifact")
+        response.headers = {"Content-Length": "9"}
+        row = probe.observe(Opener(response), URL, [PIN])
+        self.assertEqual("TRUNCATED_OR_LENGTH_MISMATCH", row["outcome"])
+        self.assertNotIn("sha256", row)
+
+    def test_declared_oversized_body_is_not_read(self):
+        response = Response(b"artifact")
+        response.headers = {"Content-Length": "999"}
+        row = probe.observe(Opener(response), URL, [PIN], max_bytes=8)
         self.assertEqual("OVERSIZED", row["outcome"])
         self.assertNotIn("sha256", row)
 

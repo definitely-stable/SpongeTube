@@ -11,12 +11,12 @@ schema v2 also observes implementation POM and .module at the configured
 Google/Central/Portal endpoints and hashes pinned implementation variant
 JARs from Central. An unpinned POM is explicitly UNPINNED, not trusted.
 A 404 at Google can be expected, and all probe observations remain separate
-from actual strict Gradle resolution. Response size, read deadline checks,
+from actual strict Gradle resolution. Response size, Content-Length consistency, cooperative read deadline checks,
 network socket timeout, redirect allowlist and workflow timeout bound the
 diagnostic. No new checksum, dependency version, repository configuration,
 cache bypass, retry or test weakening. Clean-home build retains --info
 diagnostics and configuration-cache reuse verification.
 
-Ten offline tests cover classification and exact checked-in pin selection.
+Twelve offline tests cover classification and exact checked-in pin selection.
 PENDING_CI. This is diagnostic work, not a fix for upstream availability,
 and a successful run does not disprove intermittent failures.
