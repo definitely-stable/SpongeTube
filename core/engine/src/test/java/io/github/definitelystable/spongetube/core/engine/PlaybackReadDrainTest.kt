@@ -11,6 +11,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertInstanceOf
@@ -38,21 +40,25 @@ class PlaybackReadDrainTest {
                         entered.complete(Unit)
                         release.await()
                     }
-                    // Cancellation can arrive on return to the outer IO job.
+                    // Enforce cancellation after the controlled gate even
+                    // if the dispatcher did not change on the inner return.
+                    currentCoroutineContext().ensureActive()
                     handle
-                } finally {
+                } catch (error: Throwable) {
                     handle.close()
                     cleanup.complete(Unit)
+                    throw error
                 }
             }
         })
         val session = h.runtime.newReadSession()
         val failure = AtomicReference<Throwable>()
         val returned = CountDownLatch(1)
+        val buffer = byteArrayOf(42)
         val thread = Thread {
             try {
                 session.open("v-1", 0, PlaybackReadSession.LENGTH_UNSET)
-                session.read(ByteArray(1), 0, 1)
+                session.read(buffer, 0, 1)
             } catch (error: Throwable) {
                 failure.set(error)
             } finally {
@@ -64,10 +70,12 @@ class PlaybackReadDrainTest {
         try {
             withTimeout(5_000) { entered.await() }
             thread.interrupt()
-            assertTrue(withContext(Dispatchers.IO) { returned.await(5, TimeUnit.SECONDS) })
-            assertInstanceOf(InterruptedIOException::class.java, failure.get())
-            assertEquals(1, h.store.openHandles.get())
-            assertEquals(setOf(session.readId), h.runtime.activeReadSessionIds())
+            assertTrue(withContext(Dispatchers.IO) { returned.await(5, TimeUnit.SECONDS) },
+                "loader must return while controlled IO cleanup is still held")
+            assertInstanceOf(InterruptedIOException::class.java, failure.get(), "loader interruption must be typed")
+            assertEquals(1, h.store.openHandles.get(), "held IO still owns its local handle")
+            assertEquals(setOf(session.readId), h.runtime.activeReadSessionIds(), "held read remains registered")
+            assertEquals(42.toByte(), buffer[0], "no bytes copied after interruption")
             val shutdown = async(Dispatchers.Default) { h.runtime.shutdown() }
             try {
                 // Wait until admission is closed, without admitting a leaked session.
@@ -79,14 +87,15 @@ class PlaybackReadDrainTest {
                         error.failure == PlaybackBridgeFailure.RUNTIME_CLOSED
                     }
                 }
-                assertFalse(shutdown.isCompleted)
-                assertFalse(cleanup.isCompleted)
+                assertFalse(shutdown.isCompleted, "shutdown cannot succeed before gate release")
+                assertFalse(cleanup.isCompleted, "cleanup remains behind controlled gate")
             } finally {
                 release.complete(Unit)
             }
             withTimeout(5_000) { shutdown.await() }
-            assertTrue(cleanup.isCompleted)
-            assertTrue(h.runtime.activeReadSessionIds().isEmpty())
+            assertTrue(cleanup.isCompleted, "IO cleanup completed before shutdown")
+            assertEquals(42.toByte(), buffer[0], "cancelled continuation cannot write caller buffer")
+            assertTrue(h.runtime.activeReadSessionIds().isEmpty(), "registry drained")
             assertEquals(0, h.store.openHandles.get())
             assertEquals(1, h.events(PlaybackBridgeEventKind.CLOSE).size)
         } finally {

@@ -35,8 +35,12 @@ production reserve scheduler.
 The runtime atomically registers each read session and closes admission
 under the same lock at shutdown. A loader thread interrupted while a
 suspend operation is returning from IO may leave cleanup still running.
-The blocking read API uses an unconfined continuation so cancellation
-cleanup is not bound to a departed loader event loop. Open/read remain
+The blocking read API starts a session-owned Deferred undispatched, then
+uses its own dispatcher after suspension. The loader only waits for its
+completion with an interruptible latch. Interruption cancels the Deferred
+and requests close without discarding the cleanup context. Synchronous
+caller-buffer access is serialized with close; a delayed continuation must
+not write after the loader returns on interruption. Open/read remain
 serialized; close requests finalization, and only the active operation's
 finally (or idle close) releases the local handle and deregisters the
 session. No forced close of a handle used by an active operation.
