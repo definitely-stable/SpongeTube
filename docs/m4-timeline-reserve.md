@@ -29,3 +29,28 @@ production reserve scheduler.
   in-flight seek/recovery experiment is a separate A2b gate. Cancellation is
   cooperative, not an assertion that an owner already admitted before the
   discontinuity cannot complete. No production YouTube or device speed claim.
+
+## A2a.1 read-session drain
+
+The runtime atomically registers each read session and closes admission
+under the same lock at shutdown. A loader thread interrupted while a
+suspend operation is returning from IO may leave cleanup still running.
+The blocking read API uses an unconfined continuation so cancellation
+cleanup is not bound to a departed loader event loop. Open/read remain
+serialized; close requests finalization, and only the active operation's
+finally (or idle close) releases the local handle and deregisters the
+session. No forced close of a handle used by an active operation.
+
+After recovery and broker shutdown, the runtime waits for the bounded
+reserve executor and registered read sessions (10 s local drain budget).
+Timeout reports active read IDs and is a failure, not permission to close
+the store. Concurrent shutdown callers serialize. Callers must still
+close timeline binding and release the player first; independent coverage
+refreshes outside runtime passes remain caller-owned.
+
+The cached seek Android case now additionally seeks immediately before
+player release, checks balanced OPEN/CLOSE traces, zero fetch events,
+successful runtime/store shutdown and reopens the store to check the
+seeded extent identities. Success summary is written only after these
+checks. The host checks traces and exact JUnit. This is not a full
+independent SHA/SQLite coverage oracle or proof of physical in-flight seek.

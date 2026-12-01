@@ -468,6 +468,11 @@ jobs:
           mapfile -t summaries < <(find playback/bridge/build/outputs/connected_android_test_additional_output -type f -path '*/m4-a2a-evidence/cached-seek.json')
           test "${#summaries[@]}" -eq 1
           cp "${summaries[0]}" "$root/cached-seek.json"
+          evidence_dir="$(dirname "${summaries[0]}")"
+          for name in bridge-events.jsonl fetch-events.json shutdown-summary.json; do
+            test -s "$evidence_dir/$name"
+            cp "$evidence_dir/$name" "$root/$name"
+          done
           python3 - "$root" <<'PY'
           import json, pathlib, sys, xml.etree.ElementTree as ET
           root = pathlib.Path(sys.argv[1])
@@ -483,7 +488,28 @@ jobs:
           assert row["beforeReserveUs"] == row["durablePlayableEndUs"] - row["beforePlayheadUs"]
           assert row["afterReserveUs"] == row["durablePlayableEndUs"] - row["afterPlayheadUs"]
           assert row["afterReserveUs"] > 0
-          print("M4-A2a cached Media3 seek PASS:", row)
+          assert row["runtimeShutdownComplete"] is True and row["storeClosed"] is True
+          assert row["storeReopened"] is True
+          assert row["seededExtentCount"] == row["reopenedExtentCount"] > 0
+          assert row["remoteOwnerEvents"] == 0
+          assert json.loads((root / "fetch-events.json").read_text()) == []
+          shutdown = json.loads((root / "shutdown-summary.json").read_text())
+          assert shutdown == {"runtimeShutdownComplete": True, "storeClosed": True, "failureType": None}
+          bridge = [json.loads(line) for line in (root / "bridge-events.jsonl").read_text().splitlines()]
+          active = set()
+          seen = set()
+          for event in bridge:
+              if event["event"] == "OPEN":
+                  read_id = event["readId"]
+                  assert isinstance(read_id, str) and read_id not in seen
+                  seen.add(read_id)
+                  active.add(read_id)
+              elif event["event"] == "CLOSE":
+                  assert event["readId"] in active
+                  active.remove(event["readId"])
+          assert not active and len(seen) == row["openedReadSessions"] == row["closedReadSessions"] > 0
+          assert any(event["event"] == "LOCAL_SERVE" for event in bridge)
+          print("M4-A2a cached Media3 seek and drain PASS:", row)
           PY
 
       - name: Run N0 and N1 smoke scenarios
