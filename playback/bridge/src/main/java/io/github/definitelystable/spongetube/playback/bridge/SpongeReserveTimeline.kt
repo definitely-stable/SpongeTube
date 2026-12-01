@@ -16,7 +16,7 @@ import io.github.definitelystable.spongetube.core.engine.SpongeBridgeApi
  */
 @UnstableApi
 @SpongeBridgeApi
-class SpongeReserveTimeline(
+internal class SpongeReserveTimeline(
     private val player: Player,
     runtime: PlaybackBridgeRuntime,
     private val requirements: PlaybackRequirementSet,

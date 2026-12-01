@@ -492,6 +492,7 @@ jobs:
           assert row["storeReopened"] is True
           assert row["seededExtentCount"] == row["reopenedExtentCount"] > 0
           assert row["remoteOwnerEvents"] == 0
+          assert row["sessionIdentityChecksPassed"] is True
           assert json.loads((root / "fetch-events.json").read_text()) == []
           shutdown = json.loads((root / "shutdown-summary.json").read_text())
           assert shutdown == {"runtimeShutdownComplete": True, "storeClosed": True, "failureType": None}

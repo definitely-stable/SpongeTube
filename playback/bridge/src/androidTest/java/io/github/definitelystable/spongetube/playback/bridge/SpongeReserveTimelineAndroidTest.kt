@@ -4,7 +4,6 @@ import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.platform.io.PlatformTestStorageRegistry
@@ -17,6 +16,7 @@ import io.github.definitelystable.spongetube.core.engine.PlaybackRequirementSet
 import io.github.definitelystable.spongetube.core.engine.PlaybackTransportGate
 import io.github.definitelystable.spongetube.core.engine.SpongeBridgeApi
 import io.github.definitelystable.spongetube.core.storage.ExtentStore
+import io.github.definitelystable.spongetube.core.storage.MediaAssetId
 import io.github.definitelystable.spongetube.testsupport.fixture.f1.F1FixtureAssets
 import io.github.definitelystable.spongetube.testsupport.fixture.f1.F1FixtureCatalog
 import io.github.definitelystable.spongetube.testsupport.playback.f1.F1PlaybackPlanFactory
@@ -57,8 +57,7 @@ class SpongeReserveTimelineAndroidTest {
         var storeClosed = false
         var primaryFailure: Throwable? = null
         var runtime: PlaybackBridgeRuntime? = null
-        var player: ExoPlayer? = null
-        var binding: SpongeReserveTimeline? = null
+        var session: SpongePlaybackSession? = null
         val dispatcher = object : CoroutineDispatcher() {
             private val handler = Handler(Looper.getMainLooper())
             override fun dispatch(context: CoroutineContext, block: Runnable) {
@@ -85,26 +84,41 @@ class SpongeReserveTimelineAndroidTest {
             )
             runtime = active
             withContext(dispatcher) {
-                val p = SpongePlayback.createPlayer(context, active, AUTHORITY, SpongeLoadErrorHandlingPolicy())
-                player = p
-                p.setMediaItem(SpongePlayback.mediaItem(AUTHORITY, MANIFEST_KEY))
-                p.playWhenReady = false
+                val requirements = PlaybackRequirementSet(
+                    F1FixtureCatalog.ASSET, F1FixtureCatalog.REQUIRED_REPRESENTATIONS,
+                )
+                val policy = SpongeLoadErrorHandlingPolicy()
+                assertTrue(runCatching {
+                    SpongePlaybackSession.create(
+                        context, active,
+                        PlaybackRequirementSet(MediaAssetId("fixture:foreign"), F1FixtureCatalog.REQUIRED_REPRESENTATIONS),
+                        AUTHORITY, MANIFEST_KEY, policy,
+                    )
+                }.exceptionOrNull() is IllegalArgumentException)
+                assertTrue(runCatching {
+                    SpongePlaybackSession.create(
+                        context, active,
+                        PlaybackRequirementSet(F1FixtureCatalog.ASSET, mapOf("unknown-track" to "unknown-rep")),
+                        AUTHORITY, MANIFEST_KEY, policy,
+                    )
+                }.exceptionOrNull() is IllegalArgumentException)
+                assertTrue(runCatching {
+                    SpongePlaybackSession.create(context, active, requirements, AUTHORITY, "missing.mpd", policy)
+                }.exceptionOrNull() is IllegalArgumentException)
+                assertTrue(bridgeEvents.isEmpty() && events.isEmpty())
+                val p = SpongePlaybackSession.create(context, active, requirements, AUTHORITY, MANIFEST_KEY, policy)
+                session = p
+                assertTrue(runCatching { p.fillReserveOnce(1, 1) }.exceptionOrNull() is IllegalStateException)
                 p.prepare()
                 awaitReady(p)
-                val timeline = SpongeReserveTimeline(
-                    p, active,
-                    PlaybackRequirementSet(F1FixtureCatalog.ASSET, F1FixtureCatalog.REQUIRED_REPRESENTATIONS),
-                    AUTHORITY, MANIFEST_KEY,
-                )
-                binding = timeline
-                val first = timeline.fillOnce(1_000_000L, 4) as TimelineReserveResult.Completed
+                val first = p.fillReserveOnce(1_000_000L, 4) as TimelineReserveResult.Completed
                 assertEquals(p.currentPosition * 1_000L, first.plannedAtUs)
                 assertEquals(first.plannedAtUs, first.current.playheadUs)
                 assertTrue(first.execution.requestedFetchKeys.isEmpty())
                 // Exercise Media3's listener, not manual invalidation.
                 p.seekTo(30_000L)
                 awaitReady(p)
-                val second = timeline.fillOnce(1_000_000L, 4) as TimelineReserveResult.Completed
+                val second = p.fillReserveOnce(1_000_000L, 4) as TimelineReserveResult.Completed
                 assertEquals(p.currentPosition * 1_000L, second.plannedAtUs)
                 assertEquals(30_000_000L, second.current.playheadUs)
                 assertTrue(second.generation > first.generation)
@@ -114,8 +128,6 @@ class SpongeReserveTimelineAndroidTest {
                     second.current.durableReserveUs,
                 )
                 assertTrue(second.execution.requestedFetchKeys.isEmpty())
-                timeline.close()
-                assertTrue(runCatching { timeline.fillOnce(1, 1) }.exceptionOrNull() is IllegalStateException)
                 evidence = JSONObject().apply {
                     put("schemaVersion", 1)
                     put("beforePlayheadUs", first.current.playheadUs)
@@ -129,8 +141,12 @@ class SpongeReserveTimelineAndroidTest {
                 // Do not wait for this additional seek to settle. Release
                 // immediately; runtime must wait for loader IO finalization.
                 p.seekTo(60_000L)
-                p.release()
-                player = null
+                p.close()
+                p.close()
+                assertTrue(runCatching { p.fillReserveOnce(1, 1) }.exceptionOrNull() is IllegalStateException)
+                assertTrue(runCatching { p.seekTo(0) }.exceptionOrNull() is IllegalStateException)
+                assertTrue(runCatching { p.prepare() }.exceptionOrNull() is IllegalStateException)
+                checkNotNull(evidence).put("sessionIdentityChecksPassed", true)
             }
         } catch (error: Throwable) {
             primaryFailure = error
@@ -138,18 +154,17 @@ class SpongeReserveTimelineAndroidTest {
         } finally {
             withContext(NonCancellable) {
                 try {
-                    try {
-                        withContext(dispatcher) {
-                            try { binding?.close() } finally { player?.release() }
-                        }
-                    } finally {
-                        // Fail closed: never attempt store.close after a failed
-                        // runtime drain, and do not delete the live store root.
+                    // Ownership transfers only on successful creation.
+                    // Failed managed close must not authorize store close.
+                    val owned = session
+                    if (owned != null) {
+                        withContext(dispatcher) { owned.close() }
+                    } else {
                         runtime?.shutdown()
-                        shutdownComplete = runtime != null
-                        store.close()
-                        storeClosed = true
                     }
+                    shutdownComplete = runtime != null
+                    store.close()
+                    storeClosed = true
                 } catch (cleanup: Throwable) {
                     val original = primaryFailure
                     if (original == null) {
@@ -215,7 +230,7 @@ class SpongeReserveTimelineAndroidTest {
         check(root.deleteRecursively())
     }
 
-    private suspend fun awaitReady(player: Player) {
+    private suspend fun awaitReady(player: SpongePlaybackSession) {
         withTimeout(60_000L) {
             while (player.playbackState != Player.STATE_READY) {
                 check(player.playerError == null) { "player error: ${player.playerError}" }

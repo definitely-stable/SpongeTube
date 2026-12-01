@@ -58,3 +58,29 @@ successful runtime/store shutdown and reopens the store to check the
 seeded extent identities. Success summary is written only after these
 checks. The host checks traces and exact JUnit. This is not a full
 independent SHA/SQLite coverage oracle or proof of physical in-flight seek.
+
+## A2a.2 candidate: managed session identity
+
+The public reserve entry point is now SpongePlaybackSession.create, which
+creates the DASH player from the same runtime it uses for reserve passes.
+The internal timeline constructor is not a public pairing API. The caller
+supplies one reviewed fixed requirement set; asset, inline manifest and
+timed representation presence are validated before player allocation.
+No raw mutable Player or arbitrary MediaSource is exposed by this session.
+This prevents accidental cross-runtime pairing through the new API; it is
+not a security boundary or proof of actual selected Media3 representations.
+Existing M1 player factory remains unchanged for existing callers.
+
+The caller exclusively transfers runtime shutdown responsibility after
+successful creation and retains store ownership. The session closes the
+binding, releases the player and drains runtime on its owner looper in one
+non-cancellable serialized close region. All cleanup errors are preserved;
+failed close is terminal and never authorizes closing the store. A
+creation failure leaves runtime shutdown with the caller. No automatic
+reserve passes, ABR mapping, UI, or physical in-flight seek acceptance.
+
+The existing cached seek Android scenario exercises the managed API,
+rejects wrong asset, absent manifest and unknown timed representation,
+checks use before prepare and after close, idempotent close, existing
+reserve arithmetic, balanced read events, zero remote owners and reopened
+seed IDs. Host requires the session check in the success summary.
