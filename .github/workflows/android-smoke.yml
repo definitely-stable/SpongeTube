@@ -441,6 +441,7 @@ jobs:
 
           ./gradlew --dependency-verification=strict \
             :playback:bridge:connectedDebugAndroidTest \
+            -Pandroid.testInstrumentationRunnerArguments.class=io.github.definitelystable.spongetube.playback.bridge.PlaybackBridgeAndroidTest \
             -Pandroid.testInstrumentationRunnerArguments.spongetube.m1e.originBaseUrl=http://127.0.0.1:18080
 
           cleanup_m1e_lab
@@ -451,6 +452,39 @@ jobs:
           bash scripts/ci/verify-m1-e-evidence.sh \
             build/android-smoke/m1-e-evidence \
             "$trace"
+
+      - name: Verify M4-A2a cached Media3 timeline
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="build/android-smoke/m4-a2a"
+          mkdir -p "$root"
+          cp -a playback/bridge/build/outputs/androidTest-results "$root/m1-bridge-results"
+          adb reverse --remove tcp:18080 || true
+          ./gradlew --dependency-verification=strict \
+            :playback:bridge:connectedDebugAndroidTest \
+            -Pandroid.testInstrumentationRunnerArguments.class=io.github.definitelystable.spongetube.playback.bridge.SpongeReserveTimelineAndroidTest
+          cp -a playback/bridge/build/outputs/androidTest-results "$root/timeline-results"
+          mapfile -t summaries < <(find playback/bridge/build/outputs/connected_android_test_additional_output -type f -path '*/m4-a2a-evidence/cached-seek.json')
+          test "${#summaries[@]}" -eq 1
+          cp "${summaries[0]}" "$root/cached-seek.json"
+          python3 - "$root" <<'PY'
+          import json, pathlib, sys, xml.etree.ElementTree as ET
+          root = pathlib.Path(sys.argv[1])
+          cases = [case for path in (root / "timeline-results").rglob("TEST-*.xml")
+                   for case in ET.parse(path).getroot().iter("testcase")]
+          assert len(cases) == 1
+          assert cases[0].get("classname") == "io.github.definitelystable.spongetube.playback.bridge.SpongeReserveTimelineAndroidTest"
+          assert cases[0].get("name") == "cachedSeekRebasesReserveFromActualPlayerPosition"
+          assert all(cases[0].find(tag) is None for tag in ("failure", "error", "skipped"))
+          row = json.loads((root / "cached-seek.json").read_text())
+          assert row["schemaVersion"] == 1 and row["afterPlayheadUs"] == 30_000_000
+          assert row["afterGeneration"] > row["beforeGeneration"]
+          assert row["beforeReserveUs"] == row["durablePlayableEndUs"] - row["beforePlayheadUs"]
+          assert row["afterReserveUs"] == row["durablePlayableEndUs"] - row["afterPlayheadUs"]
+          assert row["afterReserveUs"] > 0
+          print("M4-A2a cached Media3 seek PASS:", row)
+          PY
 
       - name: Run N0 and N1 smoke scenarios
         shell: bash
