@@ -22,3 +22,16 @@ Cached-seek test moved to managed session and extended with negative
 identity/lifecycle checks while retaining JUnit, physical no-fetch,
 coverage rebase, close/drain and persisted ID assertions. No new dependency
 or performance claim. PENDING_CI / DEPENDENCY HOLD.
+
+## Prior-head Android checkpoint
+
+Draft head bb7aa79407b389ef780cf891783b1a46be1641f9: Android Smoke
+46733354246 artifact 15535162859 inspected. Exact source SHA, JUnit 1/1,
+sessionIdentityChecksPassed true, 120s -> 90s reserve at 30s seek,
+generation 0 -> 1, 10 OPEN/10 CLOSE, 8 LOCAL_SERVE, no fetch events,
+store shutdown/close/reopen true, 27/27 seeded extent identities.
+Verify Linux failed Compose resolution; E0 failed during direct-path
+instrumentation. Draft is not accepted. Parent #203 reconciled with
+accepted #201 main; no overlapping session source edits. Re-run draft
+checks on updated parent and retarget only after #203 squash acceptance.
+PENDING_CI / DEPENDENCY HOLD.
