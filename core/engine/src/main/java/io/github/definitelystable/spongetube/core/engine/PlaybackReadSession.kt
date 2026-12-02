@@ -7,8 +7,17 @@ import io.github.definitelystable.spongetube.core.storage.ExtentId
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.util.concurrent.CountDownLatch
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * One open/read/close cycle over a plan resource (M1-E §6).
@@ -22,8 +31,10 @@ import kotlinx.coroutines.runBlocking
  *
  * Blocking API for the Media3 loader thread. Thread interruption during a
  * wait releases the broker lease and surfaces as [InterruptedIOException].
- * Instances are single-use and not thread-safe; [close] may be called at any
- * time, repeatedly, including without a successful [open].
+ * Open/read operations are single-use and serialized by the caller.
+ * [close] is idempotent and can race an interrupted operation. In that case
+ * it requests closure; the operation's finally owns actual handle release.
+ * Runtime shutdown waits for that finalization before storage can close.
  */
 @SpongeBridgeApi
 class PlaybackReadSession internal constructor(
@@ -41,7 +52,11 @@ class PlaybackReadSession internal constructor(
     private var openReadCalls = 0
     private var refreshCalls = 0
     private var opened = false
-    private var closed = false
+    private val lifecycleLock = Any()
+    private val operationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    @Volatile private var closed = false
+    private var operationActive = false
+    private var finalizationStarted = false
 
     /** Number of ExtentStore.openRead calls made by this session. */
     val openReadCount: Int
@@ -68,23 +83,57 @@ class PlaybackReadSession internal constructor(
     ): Int = blocking { readInternal(buffer, offset, length) }
 
     override fun close() {
-        if (closed) {
-            return
+        val finalize = synchronized(lifecycleLock) {
+            closed = true
+            claimFinalization()
         }
-        closed = true
-        val current = handle
-        handle = null
-        handleUnit = null
+        if (finalize) finishClose()
+    }
+
+    // lifecycleLock must be held; only one path may close the local handle.
+    private fun claimFinalization(): Boolean {
+        if (!closed || operationActive || finalizationStarted) return false
+        finalizationStarted = true
+        return true
+    }
+
+    private fun beginOperation() {
+        synchronized(lifecycleLock) {
+            check(!closed && !operationActive) { "read session closed or operation active" }
+            runtime.ensureReserveOpen()
+            operationActive = true
+        }
+    }
+
+    private fun endOperation() {
+        val finalize = synchronized(lifecycleLock) {
+            check(operationActive)
+            operationActive = false
+            claimFinalization()
+        }
+        if (finalize) finishClose()
+    }
+
+    private fun finishClose() {
+        var failure: Throwable? = null
         try {
-            current?.close()
+            closeHandle()
+        } catch (error: Throwable) {
+            failure = error
+            throw error
         } finally {
-            if (opened) {
-                emit(
-                    event = PlaybackBridgeEventKind.CLOSE,
-                    bytesLocal = bytesLocal,
-                    openReadCalls = openReadCalls,
-                    coverageRefreshCalls = refreshCalls,
-                )
+            try {
+                if (opened) {
+                    emit(
+                        event = PlaybackBridgeEventKind.CLOSE,
+                        bytesLocal = bytesLocal,
+                        openReadCalls = openReadCalls,
+                        coverageRefreshCalls = refreshCalls,
+                    )
+                }
+            } finally {
+                operationScope.cancel()
+                runtime.onReadSessionClosed(readId, failure)
             }
         }
     }
@@ -151,7 +200,7 @@ class PlaybackReadSession internal constructor(
         when (val target = checkNotNull(resource)) {
             is InlinePlaybackResource -> {
                 val count = minOf(length.toLong(), end - position).toInt()
-                val read = target.copyInto(position, buffer, offset, count)
+                val read = accessReadBuffer { target.copyInto(position, buffer, offset, count) }
                 check(read > 0) { "inline resource returned no bytes" }
                 position += read
                 bytesLocal += read
@@ -183,12 +232,9 @@ class PlaybackReadSession internal constructor(
                     unit.resourceEndExclusive - position,
                     end - position,
                 ).toInt()
-                val read = current.readAt(
-                    position - unit.resourceStart,
-                    buffer,
-                    offset,
-                    count,
-                )
+                val read = accessReadBuffer {
+                    current.readAt(position - unit.resourceStart, buffer, offset, count)
+                }
                 if (read <= 0) {
                     throw PlaybackBridgeException(
                         failure = PlaybackBridgeFailure.LOCAL_READ_FAILED,
@@ -431,19 +477,77 @@ class PlaybackReadSession internal constructor(
         )
     }
 
-    private fun <T> blocking(block: suspend () -> T): T =
+    /**
+     * Once close returns, an asynchronous continuation must not write into
+     * the caller's buffer. Only the actual synchronous local copy/read holds
+     * this lock; no suspending metadata or network operation holds it.
+     */
+    private suspend fun <T> accessReadBuffer(block: () -> T): T {
+        val context = currentCoroutineContext()
+        return synchronized(lifecycleLock) {
+            context.ensureActive()
+            if (closed) throw CancellationException("playback read session closed")
+            block()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun <T> blocking(block: suspend () -> T): T {
+        // The operation has an explicit session-owned Job, not a blocking
+        // loader event loop. UND starts inline; after actual suspension the
+        // Default dispatcher remains available to cancellation cleanup.
+        // The latch tracks Deferred completion including its finally block.
+        beginOperation()
+        val work = operationScope.async(start = CoroutineStart.UNDISPATCHED) {
+            var failure: Throwable? = null
+            try {
+                currentCoroutineContext().ensureActive()
+                block()
+            } catch (error: Throwable) {
+                failure = error
+                throw error
+            } finally {
+                try {
+                    endOperation()
+                } catch (cleanup: Throwable) {
+                    val original = failure
+                    if (original == null) throw cleanup
+                    if (original !== cleanup) original.addSuppressed(cleanup)
+                }
+            }
+        }
         try {
-            runBlocking { block() }
+            if (!work.isCompleted) {
+                val completed = CountDownLatch(1)
+                work.invokeOnCompletion { completed.countDown() }
+                completed.await()
+            }
+            return work.getCompleted()
         } catch (interrupted: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw InterruptedIOException(
+            val error = InterruptedIOException(
                 "interrupted while waiting for Sponge coverage",
             ).apply { initCause(interrupted) }
+            try {
+                work.cancel()
+                close()
+            } catch (cleanup: Throwable) {
+                error.addSuppressed(cleanup)
+            } finally {
+                Thread.currentThread().interrupt()
+            }
+            throw error
         } catch (cancelled: CancellationException) {
-            throw InterruptedIOException(
+            val error = InterruptedIOException(
                 "cancelled while waiting for Sponge coverage",
             ).apply { initCause(cancelled) }
+            try {
+                close()
+            } catch (cleanup: Throwable) {
+                error.addSuppressed(cleanup)
+            }
+            throw error
         }
+    }
 
     companion object {
         /** Same value as Media3 `C.LENGTH_UNSET`. */

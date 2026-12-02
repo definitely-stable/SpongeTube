@@ -316,17 +316,21 @@ internal class BridgeHarness(
     lateinit var runtime: PlaybackBridgeRuntime
         private set
 
-    fun start(): BridgeHarness {
+    fun start(
+        reader: LocalExtentReader = store.reader,
+        readDrainTimeoutMs: Long = 10_000L,
+    ): BridgeHarness {
         runBlocking { index.refresh() }
         runtime = PlaybackBridgeRuntime(
             plan = fixture.plan,
             coverageIndex = index,
             broker = broker,
             recovery = recovery,
-            reader = store.reader,
+            reader = reader,
             sessionId = "jvm-bridge",
             clockNs = { 1L },
             listener = PlaybackBridgeEventListener { bridgeEvents += it },
+            readDrainTimeoutMs = readDrainTimeoutMs,
         )
         return this
     }
